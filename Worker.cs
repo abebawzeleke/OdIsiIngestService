@@ -33,6 +33,19 @@ namespace OdIsiIngestService
     private DateTime _lastHeartbeatUtc = DateTime.MinValue;
     private int _diagnosticFramesLogged = 0;
 
+    // ── Heartbeat status (snapshot of the most recent poll, written to
+    //    dbo.IngesterStatus on the heartbeat cadence so /api/stream-freshness
+    //    and the alert email can surface the cause when data goes stale). ──
+    private int _lastChannelsOk;
+    private int _lastChannelsTotal;
+    private int _lastPollDurationMs;
+    private string? _lastOdisiError;
+    private DateTime? _lastOdisiErrorUtc;
+    private string? _lastSqlError;
+    private DateTime? _lastSqlErrorUtc;
+    private readonly DateTime _ingesterStartedUtc = DateTime.UtcNow;
+    private readonly int _ingesterPid = System.Diagnostics.Process.GetCurrentProcess().Id;
+
     // ── Throttle tracking ──
     private readonly ConcurrentDictionary<int, DateTime> _lastLiveWriteByChannel = new();
     private readonly ConcurrentDictionary<int, DateTime> _lastHistoryBucketByChannel = new();
@@ -166,6 +179,8 @@ namespace OdIsiIngestService
         catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
         {
           LogBoth($"Timed out connecting to ODiSI {_cfg.Host}:{_cfg.Port} after 10s");
+          _lastOdisiError = $"connect timeout to {_cfg.Host}:{_cfg.Port} after 10s";
+          _lastOdisiErrorUtc = DateTime.UtcNow;
         }
         catch (OperationCanceledException)
         {
@@ -174,11 +189,17 @@ namespace OdIsiIngestService
         catch (Exception ex)
         {
           LogBoth("ERROR tcp reader loop: " + ex);
+          _lastOdisiError = TruncateForStatus($"{ex.GetType().Name}: {ex.Message}");
+          _lastOdisiErrorUtc = DateTime.UtcNow;
         }
 
         var elapsed = DateTime.UtcNow - pollStartUtc;
         LogBoth($"Poll cycle: {pollChannelsReceived.Count}/{_cfg.ChannelCount} channels in {elapsed.TotalMilliseconds:F0}ms");
-        HeartbeatIfNeeded();
+        // Snapshot for the heartbeat row so a stale-stream alert can pinpoint cause.
+        _lastChannelsOk = pollChannelsReceived.Count;
+        _lastChannelsTotal = _cfg.ChannelCount;
+        _lastPollDurationMs = (int)elapsed.TotalMilliseconds;
+        await HeartbeatIfNeededAsync(stoppingToken);
 
         // Sleep for the remainder of the poll interval
         var sleepTime = LiveWriteInterval - elapsed;
@@ -375,12 +396,16 @@ namespace OdIsiIngestService
           {
             _logger.LogError(ex, "SQL error for Channel={Channel}, will reconnect", channel);
             FileLog(ex.ToString());
+            _lastSqlError = TruncateForStatus($"{ex.GetType().Name}: {ex.Message}");
+            _lastSqlErrorUtc = DateTime.UtcNow;
             TryDisposeConnection(ref conn);
           }
           catch (Exception ex)
           {
             _logger.LogError(ex, "Writer error for Channel={Channel}", channel);
             FileLog(ex.ToString());
+            _lastSqlError = TruncateForStatus($"{ex.GetType().Name}: {ex.Message}");
+            _lastSqlErrorUtc = DateTime.UtcNow;
             TryDisposeConnection(ref conn);
           }
         }
@@ -442,6 +467,7 @@ IF @@ROWCOUNT = 0
       try
       {
         await using var cmd = new SqlCommand(upsertSql, conn);
+        cmd.CommandTimeout = 120;
         cmd.Parameters.AddWithValue("@lk", channel);
         cmd.Parameters.AddWithValue("@ts", ts);
         cmd.Parameters.AddWithValue("@ch", channel);
@@ -501,6 +527,7 @@ END";
       try
       {
         await using var cmd = new SqlCommand(insertSql, conn);
+        cmd.CommandTimeout = 120;
         cmd.Parameters.AddWithValue("@bucketStart", bucketStart);
         cmd.Parameters.AddWithValue("@ts", ts);
         cmd.Parameters.AddWithValue("@ch", channel);
@@ -692,7 +719,10 @@ END";
       }
     }
 
-    private void HeartbeatIfNeeded()
+    private static string TruncateForStatus(string s)
+        => string.IsNullOrEmpty(s) ? s : (s.Length > 480 ? s.Substring(0, 480) : s);
+
+    private async Task HeartbeatIfNeededAsync(CancellationToken ct)
     {
       var now = DateTime.UtcNow;
       if (now - _lastHeartbeatUtc < TimeSpan.FromSeconds(10)) return;
@@ -700,6 +730,64 @@ END";
 
       LogBoth($"HB bytes={_bytesRead} frames={_framesFound} parsed={_jsonParsed} " +
               $"meas={_measurements} skipped={_framesSkipped}");
+
+      // UPSERT the single-row status table so /api/stream-freshness can
+      // surface "channels_ok / total" plus the most recent ODiSI/SQL error
+      // when the stale-stream alert fires. Failure here must NOT take the
+      // ingester down — wrap the whole thing in try/catch.
+      try
+      {
+        await using var conn = new SqlConnection(_cfg.SqlConnectionString);
+        await conn.OpenAsync(ct);
+
+        const string upsertSql = @"
+IF EXISTS (SELECT 1 FROM dbo.IngesterStatus WHERE Id = 1)
+  UPDATE dbo.IngesterStatus SET
+    HeartbeatUtc       = @hb,
+    ChannelsOk         = @ok,
+    ChannelsTotal      = @tot,
+    LastPollDurationMs = @dur,
+    LastOdisiError     = @oderr,
+    LastOdisiErrorUtc  = @odts,
+    LastSqlError       = @sqlerr,
+    LastSqlErrorUtc    = @sqlts,
+    IngesterPid        = @pid,
+    IngesterVersion    = @ver,
+    IngesterStartedUtc = @started,
+    UpdatedUtc         = SYSUTCDATETIME()
+  WHERE Id = 1;
+ELSE
+  INSERT INTO dbo.IngesterStatus
+    (Id, HeartbeatUtc, ChannelsOk, ChannelsTotal, LastPollDurationMs,
+     LastOdisiError, LastOdisiErrorUtc, LastSqlError, LastSqlErrorUtc,
+     IngesterPid, IngesterVersion, IngesterStartedUtc, UpdatedUtc)
+  VALUES (1, @hb, @ok, @tot, @dur, @oderr, @odts, @sqlerr, @sqlts,
+          @pid, @ver, @started, SYSUTCDATETIME());";
+
+        await using var cmd = new SqlCommand(upsertSql, conn);
+        cmd.CommandTimeout = 15;
+        cmd.Parameters.AddWithValue("@hb",      now);
+        cmd.Parameters.AddWithValue("@ok",      _lastChannelsOk);
+        cmd.Parameters.AddWithValue("@tot",     _lastChannelsTotal == 0 ? _cfg.ChannelCount : _lastChannelsTotal);
+        cmd.Parameters.AddWithValue("@dur",     (object?)_lastPollDurationMs ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@oderr",   (object?)_lastOdisiError ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@odts",    (object?)_lastOdisiErrorUtc ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@sqlerr",  (object?)_lastSqlError ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@sqlts",   (object?)_lastSqlErrorUtc ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@pid",     _ingesterPid);
+        cmd.Parameters.AddWithValue("@ver",     (object?)GetType().Assembly.GetName().Version?.ToString() ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@started", _ingesterStartedUtc);
+
+        await cmd.ExecuteNonQueryAsync(ct);
+      }
+      catch (Exception ex)
+      {
+        // Capture but do NOT log every failure — if SQL is down the alert
+        // will fire on data-staleness anyway, and we don't want to spam the
+        // log file. Just remember the most recent failure for diagnostics.
+        _lastSqlError = TruncateForStatus("heartbeat upsert: " + ex.Message);
+        _lastSqlErrorUtc = DateTime.UtcNow;
+      }
     }
 
     private void LogDiagnosticFrameFromBytes(ReadOnlyMemory<byte> bytes)
@@ -761,10 +849,24 @@ END";
       FileLog(msg);
     }
 
+    private const long LogRotateBytes = 50L * 1024 * 1024; // 50 MB
+
     private void FileLog(string msg)
     {
       try
       {
+        try
+        {
+          var fi = new FileInfo(_logFile);
+          if (fi.Exists && fi.Length > LogRotateBytes)
+          {
+            var old = _logFile + ".old";
+            if (File.Exists(old)) File.Delete(old);
+            File.Move(_logFile, old);
+          }
+        }
+        catch { /* rotation best-effort */ }
+
         File.AppendAllText(_logFile, $"{DateTime.UtcNow:O} {msg}{Environment.NewLine}");
       }
       catch
