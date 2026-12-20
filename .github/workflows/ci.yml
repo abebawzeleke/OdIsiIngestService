@@ -1,0 +1,72 @@
+name: CI
+
+# Runs on every pull request to main and on every push, so branch
+# protection on main can require the "Build and test (Release)" job to
+# pass before merge. No SQL connection, no Azure access, no secrets.
+#
+# On a push to main it also publishes the service for win-x64 and keeps
+# the output as a build artifact named with the version and commit, so
+# each deployment on Axon4D-VM can be traced back to a commit and a run.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test (Release)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore
+        run: |
+          dotnet restore OdIsiIngestService.csproj
+          dotnet restore tests/OdIsiIngestService.Tests/OdIsiIngestService.Tests.csproj
+
+      - name: Build
+        run: dotnet build OdIsiIngestService.csproj -c Release --no-restore
+
+      - name: Test
+        run: dotnet test tests/OdIsiIngestService.Tests/OdIsiIngestService.Tests.csproj -c Release --no-restore --logger "trx;LogFileName=test-results.trx"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: tests/OdIsiIngestService.Tests/TestResults/*.trx
+          if-no-files-found: ignore
+
+      - name: Publish (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          [xml]$proj = Get-Content OdIsiIngestService.csproj
+          $version = ($proj.Project.PropertyGroup | Where-Object { $_.Version } | Select-Object -First 1).Version
+          $short = "${{ github.sha }}".Substring(0, 7)
+          "PACKAGE_NAME=OdIsiIngestService-$version-$short" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          dotnet publish OdIsiIngestService.csproj -c Release -r win-x64 --self-contained false -o publish-out
+          "commit=${{ github.sha }}`nrun=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}`nversion=$version" | Out-File publish-out/BUILD-INFO.txt -Encoding utf8
+
+      - name: Upload release package (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE_NAME }}
+          path: publish-out/
+          retention-days: 90

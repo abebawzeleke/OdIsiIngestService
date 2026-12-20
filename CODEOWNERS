@@ -1,0 +1,11 @@
+# CODEOWNERS for OdIsiIngestService
+#
+# Every PR touching `main` requires review from a member of the
+# @axon4dhub/odisi-ingest-admins team once the repository is in the
+# axon4dhub organization. Branch protection enforces this via
+# "Require review from Code Owners" on the main branch protection rule.
+#
+# To add a new code-owner, add them to the odisi-ingest-admins team
+# rather than editing this file, so membership is kept in one place.
+
+* @axon4dhub/odisi-ingest-admins
