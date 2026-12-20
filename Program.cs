@@ -87,7 +87,19 @@ var host = Host.CreateDefaultBuilder(args)
             cfg["ODISI_LIVE_TABLE_NAME"] ?? "dbo.OdIsiLiveVector",
 
         HistoryTableName =
-            cfg["ODISI_HISTORY_TABLE_NAME"] ?? "dbo.OdIsiChannelHistory"
+            cfg["ODISI_HISTORY_TABLE_NAME"] ?? "dbo.OdIsiChannelHistory",
+
+        DebugHttpEnabled =
+            !bool.TryParse(cfg["ODISI_DEBUG_HTTP_ENABLED"], out var debugEnabled) || debugEnabled,
+
+        DebugHttpPrefix =
+            cfg["ODISI_DEBUG_HTTP_PREFIX"] ?? "http://localhost:8081/",
+
+        QualityWindowSeconds =
+            int.TryParse(cfg["ODISI_QUALITY_WINDOW_SECONDS"], out var qualityWindow) ? qualityWindow : 300,
+
+        QualityTableName =
+            cfg["ODISI_QUALITY_TABLE_NAME"] ?? "dbo.IngesterChannelStats"
       });
 
       // Your ingestion loop

@@ -19,4 +19,16 @@ public sealed class OdIsiConfig
   public string LiveTableName { get; set; } = "OdIsiLiveVector";
 
   public string HistoryTableName { get; set; } = "OdIsiChannelHistory";
+
+  // Local diagnostics endpoint. Bound to localhost by default so it is not
+  // reachable from the network (SOW-05). Set the prefix explicitly to expose it.
+  public bool DebugHttpEnabled { get; set; } = true;
+
+  public string DebugHttpPrefix { get; set; } = "http://localhost:8081/";
+
+  // Per-channel data-quality window written to QualityTableName (SOW-08).
+  // 0 disables quality metrics.
+  public int QualityWindowSeconds { get; set; } = 300;
+
+  public string QualityTableName { get; set; } = "dbo.IngesterChannelStats";
 }

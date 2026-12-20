@@ -361,3 +361,11 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+# Build output must not be committed (it was previously committed in the repo root)
+/OdIsiIngestService.dll
+/OdIsiIngestService.exe
+/OdIsiIngestService.deps.json
+/OdIsiIngestService.runtimeconfig.json
+/OdIsiIngestService.staticwebassets.endpoints.json
+tests/**/bin/
+tests/**/obj/
