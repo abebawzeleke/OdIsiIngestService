@@ -66,3 +66,47 @@ Edit `appsettings.json`, restart the service:
 | `ODISI_CABLE_LENGTH_METERS` | `80` | Fiber cable length |
 | `ODISI_LIVE_TABLE_NAME` | `dbo.OdIsiLiveVector` | SQL table for live data |
 | `ODISI_HISTORY_TABLE_NAME` | `dbo.OdIsiChannelHistory` | SQL table for history data |
+| `ODISI_DEBUG_HTTP_ENABLED` | `true` | Turns the local diagnostics endpoint (`/api/odisi/live`) on or off |
+| `ODISI_DEBUG_HTTP_PREFIX` | `http://localhost:8081/` | Address the diagnostics endpoint listens on. Localhost only by default, so it is not reachable from the network |
+| `ODISI_QUALITY_WINDOW_SECONDS` | `300` | Length of each per-channel data-quality window. `0` turns quality metrics off |
+| `ODISI_QUALITY_TABLE_NAME` | `dbo.IngesterChannelStats` | SQL table for data-quality metrics |
+
+## Data-quality metrics (1.13.0)
+
+At the end of each quality window the service writes one row per channel to `dbo.IngesterChannelStats` and a `QUALITY` line to the file log:
+
+| Column | Meaning |
+|---|---|
+| `PollsMissingChannel` / `PollCycles` | Poll cycles that did not deliver the channel |
+| `ConnectFailures` | Poll cycles that could not reach the controller |
+| `PartialFrames` | Frames with fewer gauges than the channel's expected count |
+| `AllZeroFrames` | Frames where every non-null gauge is exactly 0 (possible false zero) |
+| `AvgNullRatio`, `MaxNullRatio` | Share of null gauges. Some nulls are normal at connectors and splices; a change is what matters |
+| `MaxGapSeconds` | Longest time without a frame, including an outage still in progress at window end |
+
+The metrics only observe the data. Raw rows in `OdIsiLiveVector` and `OdIsiChannelHistory` are never changed.
+
+Create the table once before deploying 1.13.0 (the service keeps running without it and logs a reminder at most once an hour):
+
+```
+sqlcmd -S localhost -E -i tools\sql\001_IngesterChannelStats.sql
+```
+
+Example query, last 24 hours:
+
+```sql
+SELECT WindowStartUtc, Channel, FramesAccepted, PollsMissingChannel, PollCycles,
+       PartialFrames, AllZeroFrames, MaxNullRatio, MaxGapSeconds
+FROM dbo.IngesterChannelStats
+WHERE WindowStartUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME())
+ORDER BY WindowStartUtc DESC, Channel;
+```
+
+## SQL scripts (`tools/sql`)
+
+| Script | Purpose |
+|---|---|
+| `001_IngesterChannelStats.sql` | Creates the data-quality table |
+| `010_least_privilege_ingest.sql` | Role `odisi_ingest_writer` with only the permissions the service uses, assigned to the service's Windows identity |
+| `011_rollback_least_privilege_ingest.sql` | Removes that role |
+| `020_history_gap_report.sql` | Read-only report: daily completeness per channel and every history gap longer than N minutes |
