@@ -77,6 +77,10 @@ namespace OdIsiIngestService
     private int _frameBufLen = 0;
     private const int MaxFrameSize = 2_000_000;
 
+    // ── Per-channel data-quality metrics (SOW-08 / SOW-10) ──
+    private ChannelQualityTracker? _quality;
+    private DateTime? _lastQualityErrorLoggedUtc;
+
     public Worker(ILogger<Worker> logger, OdIsiConfig cfg)
     {
       _logger = logger;
@@ -93,7 +97,11 @@ namespace OdIsiIngestService
 
       LogBoth($"START build={GetType().Assembly.GetName().Version} host={_cfg.Host} port={_cfg.Port}");
 
-      await StartDebugHttpServer(stoppingToken);
+      if (_cfg.QualityWindowSeconds > 0)
+        _quality = new ChannelQualityTracker(_cfg.ChannelCount, DateTime.UtcNow);
+
+      if (_cfg.DebugHttpEnabled)
+        StartDebugHttpServer(stoppingToken);
 
       // Launch the SQL writer as a background task
       var writerTask = Task.Run(() => SqlWriterLoopAsync(stoppingToken), stoppingToken);
@@ -112,6 +120,7 @@ namespace OdIsiIngestService
       {
         var pollChannelsReceived = new HashSet<int>();
         var pollStartUtc = DateTime.UtcNow;
+        bool connectFailed = false;
 
         try
         {
@@ -178,6 +187,7 @@ namespace OdIsiIngestService
         }
         catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
         {
+          connectFailed = true;
           LogBoth($"Timed out connecting to ODiSI {_cfg.Host}:{_cfg.Port} after 10s");
           _lastOdisiError = $"connect timeout to {_cfg.Host}:{_cfg.Port} after 10s";
           _lastOdisiErrorUtc = DateTime.UtcNow;
@@ -188,6 +198,7 @@ namespace OdIsiIngestService
         }
         catch (Exception ex)
         {
+          connectFailed = pollChannelsReceived.Count == 0;
           LogBoth("ERROR tcp reader loop: " + ex);
           _lastOdisiError = TruncateForStatus($"{ex.GetType().Name}: {ex.Message}");
           _lastOdisiErrorUtc = DateTime.UtcNow;
@@ -200,6 +211,9 @@ namespace OdIsiIngestService
         _lastChannelsTotal = _cfg.ChannelCount;
         _lastPollDurationMs = (int)elapsed.TotalMilliseconds;
         await HeartbeatIfNeededAsync(stoppingToken);
+
+        _quality?.RecordPoll(pollChannelsReceived, connectFailed);
+        await FlushQualityIfNeededAsync(stoppingToken);
 
         // Sleep for the remainder of the poll interval
         var sleepTime = LiveWriteInterval - elapsed;
@@ -317,6 +331,12 @@ namespace OdIsiIngestService
 
       int gaugeCount = data.GetArrayLength();
       string vectorArrayJson = data.GetRawText();
+
+      if (_quality != null)
+      {
+        var (nulls, zeros) = ChannelQualityTracker.CountNullsAndZeros(data);
+        _quality.RecordFrame(channel.Value, gaugeCount, nulls, zeros, DateTime.UtcNow);
+      }
 
       Interlocked.Increment(ref _measurements);
       _lastAcceptedByChannel[channel.Value] = DateTime.UtcNow;
@@ -631,14 +651,24 @@ END";
 
 
     // ══════════════════════════════════════════════════════════════
-    //  Debug HTTP server (unchanged)
+    //  Debug HTTP server (localhost by default, see ODISI_DEBUG_HTTP_PREFIX)
     // ══════════════════════════════════════════════════════════════
 
-    private async Task StartDebugHttpServer(CancellationToken ct)
+    private void StartDebugHttpServer(CancellationToken ct)
     {
       var listener = new HttpListener();
-      listener.Prefixes.Add("http://*:8081/");
-      listener.Start();
+      try
+      {
+        listener.Prefixes.Add(_cfg.DebugHttpPrefix);
+        listener.Start();
+        LogBoth($"Debug HTTP listening on {_cfg.DebugHttpPrefix}");
+      }
+      catch (Exception ex)
+      {
+        // A bad prefix or missing URL ACL must not stop ingestion.
+        LogBoth($"Debug HTTP disabled: could not listen on {_cfg.DebugHttpPrefix}: {ex.Message}");
+        return;
+      }
 
       _ = Task.Run(async () =>
       {
@@ -716,6 +746,71 @@ END";
       {
         _logger.LogError(ex, "Failed sending ODiSI command: {Command}", commandText);
         return false;
+      }
+    }
+
+    /// <summary>
+    /// Writes one row per channel to the quality table when the window closes.
+    /// Like the heartbeat, a failure here must never stop ingestion.
+    /// </summary>
+    private async Task FlushQualityIfNeededAsync(CancellationToken ct)
+    {
+      if (_quality == null) return;
+
+      var now = DateTime.UtcNow;
+      if (!_quality.WindowElapsed(now, TimeSpan.FromSeconds(_cfg.QualityWindowSeconds))) return;
+
+      var rows = _quality.CloseWindow(now);
+
+      foreach (var r in rows)
+        LogBoth($"QUALITY ch={r.Channel} frames={r.FramesAccepted} missingPolls={r.PollsMissingChannel}/{r.PollCycles} " +
+                $"partial={r.PartialFrames} allZero={r.AllZeroFrames} maxNull={r.MaxNullRatio:P1} maxGap={r.MaxGapSeconds:F0}s");
+
+      string insertSql = $@"
+INSERT INTO {_cfg.QualityTableName}
+  (WindowStartUtc, WindowEndUtc, Channel, PollCycles, PollsMissingChannel, ConnectFailures,
+   FramesAccepted, PartialFrames, AllZeroFrames, ExpectedGaugeCount, MinGaugeCount,
+   AvgNullRatio, MaxNullRatio, ZeroGaugesTotal, MaxGapSeconds, IngesterVersion)
+VALUES
+  (@ws, @we, @ch, @polls, @miss, @cf, @frames, @partial, @allzero, @exp, @min,
+   @avgnull, @maxnull, @zeros, @gap, @ver);";
+
+      try
+      {
+        await using var conn = new SqlConnection(_cfg.SqlConnectionString);
+        await conn.OpenAsync(ct);
+        foreach (var r in rows)
+        {
+          await using var cmd = new SqlCommand(insertSql, conn);
+          cmd.CommandTimeout = 15;
+          cmd.Parameters.AddWithValue("@ws", r.WindowStartUtc);
+          cmd.Parameters.AddWithValue("@we", r.WindowEndUtc);
+          cmd.Parameters.AddWithValue("@ch", r.Channel);
+          cmd.Parameters.AddWithValue("@polls", r.PollCycles);
+          cmd.Parameters.AddWithValue("@miss", r.PollsMissingChannel);
+          cmd.Parameters.AddWithValue("@cf", r.ConnectFailures);
+          cmd.Parameters.AddWithValue("@frames", r.FramesAccepted);
+          cmd.Parameters.AddWithValue("@partial", r.PartialFrames);
+          cmd.Parameters.AddWithValue("@allzero", r.AllZeroFrames);
+          cmd.Parameters.AddWithValue("@exp", (object?)r.ExpectedGaugeCount ?? DBNull.Value);
+          cmd.Parameters.AddWithValue("@min", (object?)r.MinGaugeCount ?? DBNull.Value);
+          cmd.Parameters.AddWithValue("@avgnull", (object?)r.AvgNullRatio ?? DBNull.Value);
+          cmd.Parameters.AddWithValue("@maxnull", (object?)r.MaxNullRatio ?? DBNull.Value);
+          cmd.Parameters.AddWithValue("@zeros", r.ZeroGaugesTotal);
+          cmd.Parameters.AddWithValue("@gap", r.MaxGapSeconds);
+          cmd.Parameters.AddWithValue("@ver", (object?)GetType().Assembly.GetName().Version?.ToString() ?? DBNull.Value);
+          await cmd.ExecuteNonQueryAsync(ct);
+        }
+      }
+      catch (Exception ex)
+      {
+        // Most likely the table has not been created yet (tools/sql/001_IngesterChannelStats.sql).
+        // Log at most once an hour so the file log is not flooded.
+        if (_lastQualityErrorLoggedUtc == null || now - _lastQualityErrorLoggedUtc > TimeSpan.FromHours(1))
+        {
+          _lastQualityErrorLoggedUtc = now;
+          LogBoth($"Quality metrics not saved to {_cfg.QualityTableName}: {ex.Message}");
+        }
       }
     }
 
